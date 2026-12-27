@@ -3,8 +3,10 @@ import {
   useAgent,
   usePaseo,
   useRpc,
+  useSettings,
   useTabState,
   useTranslation,
+  useWorkspace,
 } from "@getpaseo/plugin/client";
 import { useEffect, useMemo, useRef } from "react";
 import { Platform, Text, View } from "react-native";
@@ -27,6 +29,7 @@ import {
   saveTweaks,
   updateComment,
 } from "../shared/rpc";
+import { archiveSettings, withArchived } from "../shared/archive";
 import { type CanvasApi, type CanvasHandle, mountCanvas, type Translate } from "./canvas";
 import { pickZip } from "./files";
 import { canRunOnPhone, type MobileApi, MobileCanvas } from "./mobile";
@@ -40,6 +43,8 @@ const tabStateSchema = z.object({ slug: z.string().nullable() });
 export function DesignPanel({ theme, layout, workspaceId, params, tab }: PluginAgentPanelProps) {
   const agentId = params.agentId;
   const paseo = usePaseo();
+  const archive = useSettings(archiveSettings);
+  const workspace = useWorkspace(workspaceId, (entry) => entry.projectDisplayName);
   const { t, locale } = useTranslation(messages);
   const [tabState, setTabState] = useTabState(tab, tabStateSchema, { slug: null });
   const status = useAgent(agentId, (agent) => ({ status: agent.status }))?.status ?? null;
@@ -63,8 +68,8 @@ export function DesignPanel({ theme, layout, workspaceId, params, tab }: PluginA
     importDesign: useRpc(importDesign),
   };
   // The canvas mounts once per agent; it reads the latest functions through this ref.
-  const latest = useRef({ calls, paseo, setTabState });
-  latest.current = { calls, paseo, setTabState };
+  const latest = useRef({ calls, paseo, setTabState, archive, workspace });
+  latest.current = { calls, paseo, setTabState, archive, workspace };
 
   // Phones and phone-sized windows get one artboard at a time; the canvas needs room and a mouse.
   const phone = Platform.OS !== "web" || layout.compact;
@@ -97,6 +102,13 @@ export function DesignPanel({ theme, layout, workspaceId, params, tab }: PluginA
       importDesign: (base64) => latest.current.calls.importDesign({ workspaceId, base64 }),
       pickZip,
       deleteDesign: async (slug) => (await latest.current.calls.deleteDesign({ workspaceId, slug })).trashedTo,
+      archiveDesign: async (slug, archived) => {
+        const current = latest.current.archive;
+        if (current.status !== "ready") throw new Error(current.status === "loading" ? "Archive settings are still loading" : current.error);
+        const project = latest.current.workspace || workspaceId;
+        const saved = await current.save({ archived: withArchived(current.values.archived, project, slug, archived) }, current.revision);
+        if (!saved) throw new Error(current.saveError ?? "Could not update the archive");
+      },
       saveTweaks: (slug, values) => latest.current.calls.saveTweaks({ workspaceId, slug, values }),
       moveArtboard: async (slug, artboardId, position) => {
         await latest.current.calls.moveArtboard({ workspaceId, slug, artboardId, position });
@@ -139,6 +151,7 @@ export function DesignPanel({ theme, layout, workspaceId, params, tab }: PluginA
       t: t as unknown as Translate,
       api,
       theme: theme.colors,
+      locale,
       initialSlug: initialSlug.current,
       onSlugChange: (slug) => {
         initialSlug.current = slug;

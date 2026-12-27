@@ -25,6 +25,12 @@ export const designSummarySchema = z.object({
   openComments: z.number().int(),
   /** Why design.json could not be read; null when it is fine. */
   error: z.string().nullable(),
+  /** Hidden from recents and the canvas picker until it is restored. */
+  archived: z.boolean().optional(),
+  /** When the design last changed, in ms since the epoch. */
+  updatedAt: z.number().optional(),
+  /** Came with the workspace checkout and has not been edited here. */
+  inherited: z.boolean().optional(),
 });
 export type DesignSummary = z.infer<typeof designSummarySchema>;
 
@@ -177,10 +183,12 @@ export const saveTweaks = defineRpc({
 });
 
 export const homeDesignSchema = designSummarySchema.extend({
-  /** When a file of the design last changed, in ms since the epoch. */
+  /** When the design last changed, in ms since the epoch. Clean git copies use the commit time. */
   updatedAt: z.number(),
   /** The agent that created the design, when the canvas knows it. */
   agentId: z.string().nullable(),
+  /** Came with the workspace checkout and has not been edited here. */
+  inherited: z.boolean(),
 });
 export type HomeDesign = z.infer<typeof homeDesignSchema>;
 

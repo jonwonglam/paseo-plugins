@@ -4,15 +4,18 @@ import {
   type PluginSidebarItemProps,
   usePaseo,
   useRpc,
+  useSettings,
   useTranslation,
 } from "@getpaseo/plugin/client";
 import { Icon, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { type ComponentType, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { archiveSettings, withArchivedMany } from "../shared/archive";
 import type { DesignKind } from "../shared/design";
+import { homeLayoutSettings, type HomeSection, sectionOpen } from "../shared/home-layout";
 import { getCover, type HomeDesign, type HomeProject, importDesign, initCanvas, listHome } from "../shared/rpc";
-import { canPickFiles, fileToBase64, pickZip, watchFileDrops } from "./files";
+import { canPickFiles, designCardNativeId, fileToBase64, parseDesignCardNativeId, pickZip, watchFileDrops, watchMarqueeSelect, watchScreenContextMenu } from "./files";
 import { messages } from "./i18n";
 import { PLUGIN_ICON_SVG } from "./icons";
 import { createDesign, openDesign } from "./open";
@@ -43,11 +46,27 @@ export function HomeSidebarItem({ currentScreen, openScreen }: PluginSidebarItem
 interface Card extends HomeDesign {
   workspaceId: string;
   directory: string;
+  project: string;
   where: string;
+}
+
+function dedupeCards(cards: Card[], filter: string | null): Card[] {
+  const scoped = filter ? cards.filter((card) => card.workspaceId === filter) : cards;
+  const best = new Map<string, Card>();
+  for (const card of scoped) {
+    const key = `${card.project}\0${card.slug}`;
+    const previous = best.get(key);
+    if (!previous || card.updatedAt > previous.updatedAt) best.set(key, card);
+  }
+  return [...best.values()].sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 function projectLabel(project: HomeProject): string {
   return project.workspace && project.workspace !== project.project ? `${project.project} · ${project.workspace}` : project.project;
+}
+
+function cardKey(card: { project: string; slug: string }): string {
+  return `${card.project}\0${card.slug}`;
 }
 
 function describe(error: unknown): string {
@@ -93,6 +112,8 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
   const callInitCanvas = useRpc(initCanvas);
   const callImportDesign = useRpc(importDesign);
   const toast = useToast();
+  const archive = useSettings(archiveSettings);
+  const layoutPrefs = useSettings(homeLayoutSettings);
 
   const home = useQuery({
     queryKey: ["home"],
@@ -105,7 +126,13 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
     () =>
       projects
         .flatMap((project) =>
-          project.designs.map((design) => ({ ...design, workspaceId: project.workspaceId, directory: project.directory, where: projectLabel(project) })),
+          project.designs.map((design) => ({
+            ...design,
+            workspaceId: project.workspaceId,
+            directory: project.directory,
+            project: project.project,
+            where: projectLabel(project),
+          })),
         )
         .sort((a, b) => b.updatedAt - a.updatedAt),
     [projects],
@@ -124,11 +151,22 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<string | null>(null);
+  const [menu, setMenu] = useState<{ card: Card; x: number; y: number } | null>(null);
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [marquee, setMarquee] = useState<{ x: number; y: number; width: number; height: number } | null>(null);
+  const [sections, setSections] = useState({ recent: true, earlier: true, archived: true });
+  const marqueeAt = useRef(0);
 
   // New designs go where the user last designed, else to the most recently active workspace.
-  const target = projects.find((project) => project.workspaceId === picked) ?? projects.find((project) => project.workspaceId === cards[0]?.workspaceId) ?? projects[0] ?? null;
-  const designed = projects.filter((project) => project.designs.length > 0);
-  const shown = filter ? cards.filter((card) => card.workspaceId === filter) : cards;
+  const recentCards = cards.filter((card) => !card.archived && !card.inherited);
+  const target = projects.find((project) => project.workspaceId === picked) ?? projects.find((project) => project.workspaceId === recentCards[0]?.workspaceId) ?? projects[0] ?? null;
+  const designed = projects.filter((project) => project.designs.some((design) => !design.archived && !design.inherited));
+  const recentShown = useMemo(() => dedupeCards(cards.filter((card) => !card.archived && !card.inherited), filter), [cards, filter]);
+  const earlierShown = useMemo(() => dedupeCards(cards.filter((card) => card.inherited && !card.archived), filter), [cards, filter]);
+  const archivedShown = useMemo(() => dedupeCards(cards.filter((card) => card.archived), filter), [cards, filter]);
+  const menuCards = useMemo(() => [...recentShown, ...earlierShown, ...archivedShown], [recentShown, earlierShown, archivedShown]);
+  const selectedCards = useMemo(() => menuCards.filter((card) => selected.has(cardKey(card))), [menuCards, selected]);
+  const layoutReady = layoutPrefs.status === "ready" ? layoutPrefs.values : null;
 
   async function run(key: string, task: () => Promise<void>) {
     if (busy) return;
@@ -178,7 +216,36 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
     });
   }
 
+  async function setArchivedMany(cards: Card[], archived: boolean) {
+    if (cards.length === 0) return;
+    if (archive.status !== "ready") {
+      setError(t("error", { error: archive.status === "loading" ? t("archiveLoading") : archive.error }));
+      return;
+    }
+    const next = withArchivedMany(archive.values.archived, cards, archived);
+    const saved = await archive.save({ archived: next }, archive.revision);
+    if (!saved) setError(t("error", { error: archive.saveError ?? t("archiveFailed") }));
+    else {
+      setMenu(null);
+      setSelected(new Set());
+      void home.refetch();
+    }
+  }
+
+  async function toggleSection(section: HomeSection) {
+    const open = !sections[section];
+    const next = { ...sections, [section]: open };
+    setSections(next);
+    if (layoutPrefs.status !== "ready") return;
+    const saved = await layoutPrefs.save(
+      { recentOpen: next.recent, earlierOpen: next.earlier, archivedOpen: next.archived },
+      layoutPrefs.revision,
+    );
+    if (!saved) setError(t("error", { error: layoutPrefs.saveError ?? t("layoutFailed") }));
+  }
+
   function open(card: Card) {
+    if (Date.now() - marqueeAt.current < 400) return;
     void run(`${card.workspaceId}/${card.slug}`, () =>
       openDesign({
         client,
@@ -196,6 +263,7 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
 
   // A zip dropped anywhere on the screen imports into the picked project.
   const screenRef = useRef<View>(null);
+  const listRef = useRef<View>(null);
   const importRef = useRef(importZip);
   importRef.current = importZip;
   useEffect(() => {
@@ -207,6 +275,49 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
       drop: (file) => void importRef.current(file),
     });
   }, []);
+  const menuCardsRef = useRef(menuCards);
+  menuCardsRef.current = menuCards;
+  useEffect(() => {
+    const host = screenRef.current as unknown as { addEventListener?: Function; removeEventListener?: Function } | null;
+    return watchScreenContextMenu(host, (x, y, cardId) => {
+      const parsed = cardId ? parseDesignCardNativeId(cardId) : null;
+      const card = parsed ? menuCardsRef.current.find((candidate) => candidate.workspaceId === parsed.workspaceId && candidate.slug === parsed.slug) : undefined;
+      if (!card) {
+        setMenu(null);
+        return;
+      }
+      setSelected((current) => (current.has(cardKey(card)) ? current : new Set([cardKey(card)])));
+      const screen = screenRef.current as unknown as { measureInWindow?: (cb: (sx: number, sy: number) => void) => void } | null;
+      if (screen?.measureInWindow) screen.measureInWindow((sx, sy) => setMenu({ card, x: x - sx, y: y - sy }));
+      else setMenu({ card, x, y });
+    });
+  }, []);
+  const menuCardsSelectRef = useRef(menuCards);
+  menuCardsSelectRef.current = menuCards;
+  useEffect(() => {
+    const host = listRef.current as unknown as { addEventListener?: Function; removeEventListener?: Function; getBoundingClientRect?: () => DOMRect } | null;
+    return watchMarqueeSelect(host, {
+      onChange: setMarquee,
+      onClear: () => setSelected(new Set()),
+      onCommit: (cardIds) => {
+        marqueeAt.current = Date.now();
+        const next = new Set<string>();
+        for (const id of cardIds) {
+          const parsed = parseDesignCardNativeId(id);
+          const card = parsed ? menuCardsSelectRef.current.find((candidate) => candidate.workspaceId === parsed.workspaceId && candidate.slug === parsed.slug) : undefined;
+          if (card) next.add(cardKey(card));
+        }
+        setSelected(next);
+      },
+    });
+  }, []);
+  const recentOpenPref = layoutReady ? sectionOpen(layoutReady, "recent") : null;
+  const earlierOpenPref = layoutReady ? sectionOpen(layoutReady, "earlier") : null;
+  const archivedOpenPref = layoutReady ? sectionOpen(layoutReady, "archived") : null;
+  useEffect(() => {
+    if (recentOpenPref === null || earlierOpenPref === null || archivedOpenPref === null) return;
+    setSections({ recent: recentOpenPref, earlier: earlierOpenPref, archived: archivedOpenPref });
+  }, [recentOpenPref, earlierOpenPref, archivedOpenPref]);
   const now = Date.now();
 
   const canCreate = brief.trim() !== "" && target !== null && busy === null;
@@ -392,10 +503,45 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
         </View>
       ) : null}
       {compact ? null : newDesign}
+      <View ref={listRef} collapsable={false} style={{ flex: 1, overflow: "hidden" }}>
       <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.listPane}>
         {compact ? newDesign : null}
+        {selectedCards.length > 0 ? (
+          <View style={styles.selectionBar}>
+            <Text style={styles.selectionText}>{t("selectedCount", { count: selectedCards.length })}</Text>
+            {selectedCards.some((card) => !card.archived) ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => void setArchivedMany(selectedCards.filter((card) => !card.archived), true)}
+                style={(state) => [styles.selectionAction, (state as PressState).hovered && styles.hover]}
+              >
+                <Icon name="Archive" size={14} color={colors.foregroundMuted} />
+                <Text style={styles.optionText}>{t("archiveSelected")}</Text>
+              </Pressable>
+            ) : null}
+            {selectedCards.some((card) => card.archived) ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => void setArchivedMany(selectedCards.filter((card) => card.archived), false)}
+                style={(state) => [styles.selectionAction, (state as PressState).hovered && styles.hover]}
+              >
+                <Icon name="ArchiveRestore" size={14} color={colors.foregroundMuted} />
+                <Text style={styles.optionText}>{t("unarchiveSelected")}</Text>
+              </Pressable>
+            ) : null}
+            <Pressable accessibilityRole="button" onPress={() => setSelected(new Set())} style={(state) => [styles.selectionAction, (state as PressState).hovered && styles.hover]}>
+              <Text style={styles.optionText}>{t("clearSelection")}</Text>
+            </Pressable>
+          </View>
+        ) : null}
         <View style={styles.listHeader}>
-          <Text style={styles.heading}>{t("recent")}</Text>
+          <SectionHeader
+            title={t("recent")}
+            open={sections.recent}
+            colors={colors}
+            styles={styles}
+            onToggle={() => void toggleSection("recent")}
+          />
           {designed.length > 1 ? (
             <View style={styles.filters}>
               {[null, ...designed.map((project) => project.workspaceId)].map((id) => {
@@ -417,20 +563,129 @@ function Home({ theme, layout, navigation, client }: PluginScreenProps & { clien
           ) : null}
         </View>
         {home.error ? <Text style={styles.error}>{t("error", { error: describe(home.error) })}</Text> : null}
-        {home.data && shown.length === 0 ? <Text style={styles.muted}>{t("emptyTitle")}</Text> : null}
+        {sections.recent && home.data && recentShown.length === 0 ? <Text style={styles.muted}>{t("emptyTitle")}</Text> : null}
+        {sections.recent ? (
         <Grid
-          cards={shown}
+          cards={recentShown}
           colors={colors}
           styles={styles}
           busy={busy}
+          selected={selected}
           meta={(card) => {
             const parts = [card.where, relativeTime(card.updatedAt, now, locale)];
             if (card.openComments > 0) parts.push(t("openComments", { count: card.openComments }));
             return parts.join(" · ");
           }}
           onOpen={open}
+          onMenu={(card, x, y) => {
+            const host = screenRef.current as unknown as { measureInWindow?: (cb: (sx: number, sy: number) => void) => void } | null;
+            if (host?.measureInWindow) host.measureInWindow((sx, sy) => setMenu({ card, x: x - sx, y: y - sy }));
+            else setMenu({ card, x, y });
+          }}
         />
+        ) : null}
+        {earlierShown.length > 0 ? (
+          <>
+            <SectionHeader
+              title={t("earlierDesigns")}
+              open={sections.earlier}
+              colors={colors}
+              styles={styles}
+              onToggle={() => void toggleSection("earlier")}
+            />
+            {sections.earlier ? (
+            <Grid
+              cards={earlierShown}
+              colors={colors}
+              styles={styles}
+              busy={busy}
+              selected={selected}
+              meta={(card) => {
+                const parts = [card.where, relativeTime(card.updatedAt, now, locale)];
+                if (card.openComments > 0) parts.push(t("openComments", { count: card.openComments }));
+                return parts.join(" · ");
+              }}
+              onOpen={open}
+              onMenu={(card, x, y) => {
+                const host = screenRef.current as unknown as { measureInWindow?: (cb: (sx: number, sy: number) => void) => void } | null;
+                if (host?.measureInWindow) host.measureInWindow((sx, sy) => setMenu({ card, x: x - sx, y: y - sy }));
+                else setMenu({ card, x, y });
+              }}
+            />
+            ) : null}
+          </>
+        ) : null}
+        {archivedShown.length > 0 ? (
+          <>
+            <SectionHeader
+              title={t("archived")}
+              open={sections.archived}
+              colors={colors}
+              styles={styles}
+              onToggle={() => void toggleSection("archived")}
+            />
+            {sections.archived ? (
+            <Grid
+              cards={archivedShown}
+              colors={colors}
+              styles={styles}
+              busy={busy}
+              selected={selected}
+              meta={(card) => {
+                const parts = [card.where, relativeTime(card.updatedAt, now, locale)];
+                if (card.openComments > 0) parts.push(t("openComments", { count: card.openComments }));
+                return parts.join(" · ");
+              }}
+              onOpen={open}
+              onMenu={(card, x, y) => {
+                const host = screenRef.current as unknown as { measureInWindow?: (cb: (sx: number, sy: number) => void) => void } | null;
+                if (host?.measureInWindow) host.measureInWindow((sx, sy) => setMenu({ card, x: x - sx, y: y - sy }));
+                else setMenu({ card, x, y });
+              }}
+            />
+            ) : null}
+          </>
+        ) : null}
       </ScrollView>
+      {marquee ? <View pointerEvents="none" style={[styles.marquee, { left: marquee.x, top: marquee.y, width: marquee.width, height: marquee.height }]} /> : null}
+      </View>
+      {menu ? (
+        <>
+          <Pressable accessibilityLabel={t("close")} onPress={() => setMenu(null)} style={styles.backdrop} />
+          <View style={[styles.cardMenu, { left: menu.x, top: menu.y }]}>
+            {(() => {
+              const grouped = selected.has(cardKey(menu.card)) && selectedCards.length > 1;
+              const targets = grouped ? selectedCards : [menu.card];
+              const archiveTargets = targets.filter((card) => !card.archived);
+              const restoreTargets = targets.filter((card) => card.archived);
+              return (
+                <>
+                  {archiveTargets.length > 0 ? (
+                    <Pressable
+                      accessibilityRole="menuitem"
+                      onPress={() => void setArchivedMany(archiveTargets, true)}
+                      style={(state) => [styles.option, (state as PressState).hovered && styles.hover]}
+                    >
+                      <Icon name="Archive" size={14} color={colors.foregroundMuted} />
+                      <Text style={styles.optionText}>{grouped && archiveTargets.length > 1 ? t("archiveSelected") : t("archiveDesign")}</Text>
+                    </Pressable>
+                  ) : null}
+                  {restoreTargets.length > 0 ? (
+                    <Pressable
+                      accessibilityRole="menuitem"
+                      onPress={() => void setArchivedMany(restoreTargets, false)}
+                      style={(state) => [styles.option, (state as PressState).hovered && styles.hover]}
+                    >
+                      <Icon name="ArchiveRestore" size={14} color={colors.foregroundMuted} />
+                      <Text style={styles.optionText}>{grouped && restoreTargets.length > 1 ? t("unarchiveSelected") : t("unarchiveDesign")}</Text>
+                    </Pressable>
+                  ) : null}
+                </>
+              );
+            })()}
+          </View>
+        </>
+      ) : null}
     </View>
   );
 }
@@ -454,20 +709,51 @@ function FidelityPreview({ kind, colors }: { kind: Fidelity; colors: Colors }) {
   );
 }
 
+function SectionHeader({
+  title,
+  open,
+  colors,
+  styles,
+  onToggle,
+}: {
+  title: string;
+  open: boolean;
+  colors: Colors;
+  styles: Styles;
+  onToggle: () => void;
+}) {
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ expanded: open }}
+      accessibilityLabel={title}
+      onPress={onToggle}
+      style={(state) => [styles.sectionHeader, (state as PressState).hovered && styles.hover]}
+    >
+      <Icon name={open ? "ChevronDown" : "ChevronRight"} size={16} color={colors.foregroundMuted} />
+      <Text style={styles.heading}>{title}</Text>
+    </Pressable>
+  );
+}
+
 function Grid({
   cards,
   colors,
   styles,
   busy,
+  selected,
   meta,
   onOpen,
+  onMenu,
 }: {
   cards: Card[];
   colors: Colors;
   styles: Styles;
   busy: string | null;
+  selected: Set<string>;
   meta: (card: Card) => string;
   onOpen: (card: Card) => void;
+  onMenu: (card: Card, x: number, y: number) => void;
 }) {
   const [width, setWidth] = useState(0);
   const columns = Math.max(1, Math.floor((width + GAP) / (CARD_MIN + GAP)));
@@ -483,8 +769,10 @@ function Grid({
               colors={colors}
               styles={styles}
               opening={busy === `${card.workspaceId}/${card.slug}`}
+              selected={selected.has(cardKey(card))}
               meta={meta(card)}
               onOpen={() => onOpen(card)}
+              onMenu={(x, y) => onMenu(card, x, y)}
             />
           ))
         : null}
@@ -498,16 +786,20 @@ function DesignCard({
   colors,
   styles,
   opening,
+  selected,
   meta,
   onOpen,
+  onMenu,
 }: {
   card: Card;
   width: number;
   colors: Colors;
   styles: Styles;
   opening: boolean;
+  selected: boolean;
   meta: string;
   onOpen: () => void;
+  onMenu: (x: number, y: number) => void;
 }) {
   const callGetCover = useRpc(getCover);
   const cover = useQuery({
@@ -520,14 +812,16 @@ function DesignCard({
   const thumbHeight = Math.round(width * THUMB_RATIO);
   return (
     <Pressable
+      nativeID={designCardNativeId(card.workspaceId, card.slug)}
       accessibilityRole="button"
       accessibilityLabel={card.title}
       onPress={onOpen}
+      onLongPress={() => onMenu(24, 24)}
       style={(state) => [{ width, opacity: opening ? 0.6 : 1 }]}
     >
       {(state) => (
         <>
-          <View style={[styles.thumb, (state as PressState).hovered && styles.thumbHover]}>
+          <View style={[styles.thumb, selected && styles.thumbSelected, (state as PressState).hovered && styles.thumbHover]}>
             <Thumbnail cover={cover.data?.cover ?? null} width={width - 2} height={thumbHeight} background={colors.surface2} />
           </View>
           <Text style={styles.cardTitle} numberOfLines={1}>
@@ -571,6 +865,11 @@ function makeStyles(colors: Colors, compact: boolean) {
     fidelityTextOn: { color: colors.foreground, fontWeight: "500" as const },
     listPane: { padding: compact ? 16 : 24, gap: 16 },
     heading: { color: colors.foreground, fontSize: 17, fontWeight: "600" as const },
+    sectionHeader: { flexDirection: "row" as const, alignItems: "center" as const, gap: 6, alignSelf: "flex-start" as const, paddingVertical: 2, paddingRight: 8, borderRadius: 8 },
+    selectionBar: { flexDirection: "row" as const, flexWrap: "wrap" as const, alignItems: "center" as const, gap: 8, padding: 8, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface1 },
+    selectionText: { color: colors.foreground, fontSize: 13, fontWeight: "500" as const, marginRight: 4 },
+    selectionAction: { height: 28, flexDirection: "row" as const, alignItems: "center" as const, gap: 6, paddingHorizontal: 8, borderRadius: 7 },
+    marquee: { position: "absolute" as const, borderWidth: 1, borderColor: colors.accent, backgroundColor: "transparent", zIndex: 15 },
     muted: { color: colors.foregroundMuted, fontSize: 13 },
     kindOn: { backgroundColor: colors.foreground, borderColor: colors.foreground },
     kindText: { color: colors.foreground, fontSize: 13 },
@@ -664,7 +963,23 @@ function makeStyles(colors: Colors, compact: boolean) {
     grid: { flexDirection: "row" as const, flexWrap: "wrap" as const, gap: GAP },
     thumb: { borderRadius: 10, borderWidth: 1, borderColor: colors.border, overflow: "hidden" as const, backgroundColor: colors.surface2 },
     thumbHover: { borderColor: colors.foregroundMuted },
+    thumbSelected: { borderColor: colors.accent, borderWidth: 2 },
     cardTitle: { color: colors.foreground, fontSize: 14, fontWeight: "500" as const, marginTop: 8 },
     cardMeta: { color: colors.foregroundMuted, fontSize: 12, marginTop: 2 },
+    cardMenu: {
+      position: "absolute" as const,
+      zIndex: 40,
+      minWidth: 180,
+      padding: 4,
+      borderRadius: 12,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surface1,
+      shadowColor: "#000",
+      shadowOpacity: 0.16,
+      shadowRadius: 18,
+      shadowOffset: { width: 0, height: 8 },
+      elevation: 8,
+    },
   };
 }

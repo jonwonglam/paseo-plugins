@@ -1,11 +1,13 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { archiveSettings } from "./shared/archive";
 import { ENABLED_LABEL } from "./shared/prompts";
 import { registerHandlers } from "./server/handlers";
 import { isInitialized } from "./server/store";
 import { createDesignTools } from "./server/tools";
 
 export default function contribute(server: PluginServerContext) {
-  registerHandlers(server);
+  const settings = server.registerSettings(archiveSettings);
+  registerHandlers(server, Date.now, settings);
 
   const tools = createDesignTools();
   // Tools attach when a session opens: agents in a workspace that uses the canvas, or labelled for it.

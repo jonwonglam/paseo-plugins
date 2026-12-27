@@ -52,13 +52,26 @@ export const CANVAS_CSS = `
 .dc-picker[hidden] { display: none; }
 .dc-picker-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
 .dc-picker svg { width: 14px; height: 14px; flex: none; color: var(--dc-muted); }
-.dc-menu { position: absolute; z-index: 25; min-width: 260px; max-width: 380px; max-height: 60%; overflow: auto; padding: 4px; border-radius: 10px;
+.dc-menu { position: absolute; z-index: 25; min-width: 280px; max-width: 380px; max-height: 60%; overflow: auto; padding: 4px; border-radius: 10px;
   background: var(--dc-surface); border: 1px solid var(--dc-border); box-shadow: 0 12px 32px rgba(0,0,0,.18); }
+.dc-menu:not(.dc-row-menu) { display: flex; flex-direction: column; overflow: hidden; padding: 0; }
+.dc-menu-filter { flex: none; height: 30px; margin: 6px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--dc-border);
+  background: var(--dc-bg); color: var(--dc-fg); font: inherit; outline: none; }
+.dc-menu-filter:focus { border-color: var(--dc-accent); }
+.dc-menu-list { flex: 1; min-height: 0; overflow: auto; padding: 0 4px 4px; }
+.dc-menu-foot { flex: none; padding: 4px; border-top: 1px solid var(--dc-border); }
+.dc-menu-section { display: flex; align-items: center; justify-content: flex-start; gap: 6px; width: 100%; height: 28px; margin-top: 4px; padding: 0 8px; border: 0; border-radius: 6px;
+  background: transparent; color: var(--dc-muted); font: inherit; font-size: 12px; font-weight: 600; text-align: left; cursor: pointer; }
+.dc-menu-section:hover, .dc-menu-section:focus-visible { background: var(--dc-surface2); color: var(--dc-fg); }
+.dc-menu-count { margin-left: auto; font-weight: 500; }
 /* One grid for every row: 4px menu padding, 8px row inset, a 16px icon column, 8px gap, then the name. */
-.dc-menu-item { position: relative; display: flex; align-items: center; height: 32px; border-radius: 6px; }
+.dc-menu-item { position: relative; display: flex; align-items: center; min-height: 32px; border-radius: 6px; }
 .dc-menu-item:hover, .dc-menu-item:focus-within { background: var(--dc-surface2); }
-.dc-menu-pick { flex: 1; min-width: 0; height: 32px; display: flex; align-items: center; gap: 8px; padding: 0 8px; border: 0; border-radius: 6px;
+.dc-menu-pick { flex: 1; min-width: 0; min-height: 32px; display: flex; align-items: center; gap: 8px; padding: 4px 8px; border: 0; border-radius: 6px;
   background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; outline: none; }
+.dc-menu-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.dc-menu-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dc-muted); font-size: 11px; }
+.dc-menu-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--dc-accent); }
 .dc-menu-pick:focus-visible { box-shadow: inset 0 0 0 1.5px var(--dc-accent); }
 .dc-menu-icon { width: 16px; height: 16px; flex: none; display: grid; place-items: center; color: var(--dc-muted); }
 .dc-current .dc-menu-icon { color: var(--dc-accent); }

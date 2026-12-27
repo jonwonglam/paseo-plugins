@@ -18,7 +18,7 @@ const theme = {
   statusDanger: "#a00",
 };
 
-const t = (key: string, values?: Record<string, string>) => (values ? `${key}:${JSON.stringify(values)}` : key);
+const t = (key: string, values?: Record<string, string | number>) => (values ? `${key}:${JSON.stringify(values)}` : key);
 
 const comment: Comment = {
   id: "c-aaaa1111",
@@ -475,8 +475,87 @@ describe("design menu", () => {
 
   test("lists each design by its name only, with new design last", async () => {
     const { menu } = await openMenu();
-    expect([...menu.querySelectorAll(".dc-menu-title")].map((n) => n.textContent)).toEqual(["Pricing", "newDesign", "importDesign"]);
+    expect([...menu.querySelectorAll(".dc-menu-list .dc-menu-title")].map((n) => n.textContent)).toEqual(["Pricing"]);
+    expect([...menu.querySelectorAll(".dc-menu-foot .dc-menu-title")].map((n) => n.textContent)).toEqual(["newDesign", "importDesign"]);
     expect(menu.querySelector(".dc-menu-new .dc-menu-icon svg")).not.toBeNull();
+    expect(menu.querySelector(".dc-menu-filter")).not.toBeNull();
+  });
+
+  test("pins the open design, groups the rest, and filters by name", async () => {
+    const api = fakeApi(design([]));
+    api.listDesigns = async () => ({
+      initialized: true,
+      designs: [
+        { slug: "pricing", title: "Pricing", kind: "prototype", artboards: 1, openComments: 0, error: null, updatedAt: 30 },
+        { slug: "older", title: "Older mock", kind: "wireframe", artboards: 1, openComments: 2, error: null, updatedAt: 20, inherited: true },
+        { slug: "newer", title: "Newer mock", kind: "one-pager", artboards: 1, openComments: 0, error: null, updatedAt: 40 },
+        { slug: "hidden", title: "Hidden mock", kind: "prototype", artboards: 1, openComments: 0, error: null, updatedAt: 10, archived: true },
+      ],
+      version: "g1",
+    });
+    const host = mount(api);
+    await settle();
+    handle!.select("pricing");
+    await settle();
+    (host.querySelector('[data-testid="design-canvas-picker"]') as HTMLButtonElement).click();
+    const menu = host.querySelector('[data-testid="design-canvas-menu"]') as HTMLElement;
+    expect([...menu.querySelectorAll(".dc-menu-list .dc-menu-item .dc-menu-title")].map((n) => n.textContent)).toEqual(["Pricing", "Newer mock"]);
+    expect(menu.querySelector('[data-design="newer"] .dc-menu-meta')?.textContent).toContain("kind_one-pager");
+    expect([...menu.querySelectorAll(".dc-menu-foot .dc-menu-title")].map((n) => n.textContent)).toEqual(["newDesign", "importDesign"]);
+    expect([...menu.querySelectorAll(".dc-menu-section .dc-menu-title")].map((n) => n.textContent)).toEqual(["recent", "earlierDesigns", "archived"]);
+    (menu.querySelectorAll(".dc-menu-section")[1] as HTMLButtonElement).click();
+    expect([...menu.querySelectorAll(".dc-menu-list .dc-menu-item .dc-menu-title")].map((n) => n.textContent)).toEqual(["Pricing", "Newer mock", "Older mock"]);
+    const filter = menu.querySelector(".dc-menu-filter") as HTMLInputElement;
+    filter.value = "hidden";
+    filter.dispatchEvent(new Event("input", { bubbles: true }));
+    expect([...menu.querySelectorAll(".dc-menu-list .dc-menu-item .dc-menu-title")].map((n) => n.textContent)).toEqual(["Hidden mock"]);
+  });
+
+  test("Earlier can collapse even when Recent is empty", async () => {
+    const api = fakeApi(design([]));
+    api.listDesigns = async () => ({
+      initialized: true,
+      designs: [
+        { slug: "pricing", title: "Pricing", kind: "prototype", artboards: 1, openComments: 0, error: null, updatedAt: 30 },
+        { slug: "older", title: "Older mock", kind: "wireframe", artboards: 1, openComments: 0, error: null, updatedAt: 20, inherited: true },
+      ],
+      version: "e1",
+    });
+    const host = mount(api);
+    await settle();
+    handle!.select("pricing");
+    await settle();
+    (host.querySelector('[data-testid="design-canvas-picker"]') as HTMLButtonElement).click();
+    const menu = host.querySelector('[data-testid="design-canvas-menu"]') as HTMLElement;
+    expect([...menu.querySelectorAll(".dc-menu-list .dc-menu-item .dc-menu-title")].map((n) => n.textContent)).toEqual(["Pricing", "Older mock"]);
+    (menu.querySelector(".dc-menu-section") as HTMLButtonElement).click();
+    expect([...menu.querySelectorAll(".dc-menu-list .dc-menu-item .dc-menu-title")].map((n) => n.textContent)).toEqual(["Pricing"]);
+    (host.querySelector(".dc-menu-section") as HTMLButtonElement).click();
+    expect([...host.querySelectorAll(".dc-menu-list .dc-menu-item .dc-menu-title")].map((n) => n.textContent)).toEqual(["Pricing", "Older mock"]);
+  });
+
+  test("opening the menu picks up designs archived while the tab was away", async () => {
+    const api = fakeApi(design([]));
+    let archived = false;
+    api.listDesigns = async () => ({
+      initialized: true,
+      designs: [
+        { slug: "pricing", title: "Pricing", kind: "prototype", artboards: 1, openComments: 0, error: null, updatedAt: 30 },
+        { slug: "older", title: "Older mock", kind: "wireframe", artboards: 1, openComments: 0, error: null, updatedAt: 20, inherited: true, archived },
+      ],
+      version: archived ? "a2" : "a1",
+    });
+    const host = mount(api);
+    await settle();
+    handle!.select("pricing");
+    await settle();
+    archived = true;
+    (host.querySelector('[data-testid="design-canvas-picker"]') as HTMLButtonElement).click();
+    await settle();
+    const menu = host.querySelector('[data-testid="design-canvas-menu"]') as HTMLElement;
+    expect([...menu.querySelectorAll(".dc-menu-section .dc-menu-title")].map((n) => n.textContent)).toEqual(["archived"]);
+    (menu.querySelector(".dc-menu-section") as HTMLButtonElement).click();
+    expect([...host.querySelectorAll(".dc-menu-list .dc-menu-item .dc-menu-title")].map((n) => n.textContent)).toEqual(["Pricing", "Older mock"]);
   });
 
   function pickFromMore(host: HTMLElement, menu: HTMLElement, index: number) {

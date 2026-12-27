@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+### Added
+
+- Right-click a design on the home screen to archive it, so it leaves Recent. Archived designs stay in an Archived section, where a right-click restores them. The canvas design menu can archive and restore too.
+- Drag across the home screen to select several designs, then archive or restore the selection together.
+- Recent, Earlier, and Archived can be collapsed. This device remembers which sections are open.
+- The canvas design menu groups designs like the home screen, pins the open design, sorts by last change, and can filter by name. Each row shows kind, last change and open comments. New design and Import stay at the bottom of the menu.
+
+### Changed
+
+- Renamed the plugin to Jon's Design canvas.
+
+### Fixed
+
+- Recent no longer treats every design copied into a new worktree as just updated. Designs that arrived with the checkout and have not been edited there stay under Earlier, and the same mock is listed once per project.
+- Right-clicking a second design card opens Archive or Unarchive again, instead of the browser menu.
+- The canvas design menu opens for one-pager designs. A missing kind label no longer leaves only the filter field.
+- Recent, Earlier, and Archived labels in the canvas design menu are left-aligned.
+- Earlier and Archived in the canvas design menu can be collapsed again. They no longer snap back open.
+- Archiving a design on the home screen hides it from the canvas menu too. The canvas now matches archives by project name, and it reloads the list when the menu opens or the tab comes back.
+
 ## [0.6.0] - 2026-12-22
 
 ### Added

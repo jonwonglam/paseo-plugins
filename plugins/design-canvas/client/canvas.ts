@@ -1,5 +1,6 @@
-import { type Anchor, type Comment, type CommentStatus, isOpen, type MoveStyle, type TextTarget } from "../shared/design";
+import { type Anchor, type Comment, type CommentStatus, type DesignKind, isOpen, type MoveStyle, type TextTarget } from "../shared/design";
 import { applyTweaksPrompt, commentsPrompt, tweaksPrompt } from "../shared/prompts";
+import { byRecent, designMatches, designSection, type DesignSection } from "../shared/menu";
 import type { ArtboardView, DesignSummary, DesignView } from "../shared/rpc";
 import {
   type CanvasMode,
@@ -40,7 +41,7 @@ import {
 import { buildSrcdoc } from "./runtime";
 import { applyTheme, CANVAS_CSS, type ThemeColors } from "./styles";
 
-export type Translate = (key: string, values?: Record<string, string>) => string;
+export type Translate = (key: string, values?: Record<string, string | number>) => string;
 export type AgentStatus = "initializing" | "idle" | "running" | "error" | "closed" | null;
 
 export interface DesignList {
@@ -74,6 +75,8 @@ export interface CanvasApi {
   renameDesign(slug: string, title: string): Promise<void>;
   /** Moves a design to design/.trash/ and returns where it went. */
   deleteDesign(slug: string): Promise<string>;
+  /** Hides a design from recents and the picker, or brings it back. */
+  archiveDesign?(slug: string, archived: boolean): Promise<void>;
   /** The design as a zip to share, and the name to save it under. */
   exportDesign(slug: string): Promise<{ fileName: string; base64: string }>;
   /** Unpacks an exported design (a zip, in base64) into this workspace. */
@@ -91,6 +94,7 @@ export interface CanvasOptions {
   onSlugChange(slug: string | null): void;
   /** How often to look for changes on disk. */
   pollMs?: number;
+  locale?: string;
 }
 
 export interface CanvasHandle {
@@ -329,6 +333,9 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   /** The design whose name is being edited in the menu, and the one asking to be deleted. */
   let menuRenaming: string | null = null;
   let menuAsking: string | null = null;
+  let menuFilter = "";
+  const menuSections: Record<DesignSection, boolean> = { recent: true, earlier: false, archived: false };
+  let menuJustOpened = false;
   /** The actions of one design, opened from its row's ⋯ button. */
   let rowMenu: { slug: string; node: HTMLDivElement; anchor: HTMLElement } | null = null;
   let popover: { state: Popover; node: HTMLDivElement } | null = null;
@@ -1560,11 +1567,13 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     menu.addEventListener("pointerdown", (event) => event.stopPropagation());
     menu.addEventListener("keydown", menuKey);
     root.append(menu);
-    renderMenu();
     const at = picker.getBoundingClientRect();
     const box = root.getBoundingClientRect();
     menu.style.left = `${at.left - box.left}px`;
     menu.style.top = `${at.bottom - box.top + 4}px`;
+    menuJustOpened = true;
+    renderMenu();
+    void loadList().catch(() => {});
     picker.classList.add("dc-on");
     picker.setAttribute("aria-expanded", "true");
     (menu.querySelector<HTMLElement>(".dc-current .dc-menu-pick") ?? menu.querySelector<HTMLElement>(".dc-menu-pick"))?.focus();
@@ -1577,8 +1586,46 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     menu = null;
     menuRenaming = null;
     menuAsking = null;
+    menuFilter = "";
     picker.classList.remove("dc-on");
     picker.setAttribute("aria-expanded", "false");
+  }
+
+  function relativeTime(at: number, now: number): string {
+    const seconds = Math.round((at - now) / 1000);
+    const steps: [Intl.RelativeTimeFormatUnit, number][] = [
+      ["year", 31_536_000],
+      ["month", 2_592_000],
+      ["week", 604_800],
+      ["day", 86_400],
+      ["hour", 3_600],
+      ["minute", 60],
+    ];
+    try {
+      const format = new Intl.RelativeTimeFormat(options.locale ?? "en", { numeric: "auto" });
+      for (const [unit, size] of steps) {
+        if (Math.abs(seconds) >= size) return format.format(Math.round(seconds / size), unit);
+      }
+      return format.format(0, "minute");
+    } catch {
+      return new Date(at).toLocaleDateString();
+    }
+  }
+
+  const kindKey: Record<DesignKind, string> = {
+    prototype: "kind_prototype",
+    wireframe: "kind_wireframe",
+    "one-pager": "kind_one-pager",
+    slides: "kind_slides",
+    other: "kind_other",
+  };
+
+  function rowMeta(summary: DesignSummary): string {
+    const parts: string[] = [];
+    if (summary.kind) parts.push(t(kindKey[summary.kind]));
+    if (summary.updatedAt) parts.push(relativeTime(summary.updatedAt, Date.now()));
+    if (summary.openComments > 0) parts.push(countText("openComments", summary.openComments));
+    return parts.join(" · ");
   }
 
   function titleOf(summary: DesignSummary): string {
@@ -1646,7 +1693,12 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     pick.type = "button";
     pick.setAttribute("role", "menuitemradio");
     pick.setAttribute("aria-checked", String(current));
-    pick.append(mark, el("span", "dc-menu-title", titleOf(summary)));
+    const copy = el("span", "dc-menu-copy");
+    copy.append(el("span", "dc-menu-title", titleOf(summary)));
+    const meta = rowMeta(summary);
+    if (meta) copy.append(el("span", "dc-menu-meta", meta));
+    pick.append(mark, copy);
+    if (summary.openComments > 0) pick.append(el("span", "dc-menu-dot"));
     pick.addEventListener("click", () => {
       closeMenu();
       void selectDesign(summary.slug);
@@ -1691,6 +1743,9 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     node.append(
       entry(t("renameDesign"), "edit", () => startRename(summary.slug)),
       entry(t("exportDesign"), "download", () => void exportFromMenu(summary)),
+      ...(api.archiveDesign
+        ? [entry(t(summary.archived ? "unarchiveDesign" : "archiveDesign"), "archive", () => void archiveFromMenu(summary))]
+        : []),
       el("div", "dc-menu-sep"),
       entry(t("deleteConfirm"), "trash", () => {
         menuAsking = summary.slug;
@@ -1767,9 +1822,63 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
 
   function renderMenu(): void {
     if (!menu) return;
+    const filterFocused = doc.activeElement instanceof win!.HTMLInputElement && doc.activeElement.classList.contains("dc-menu-filter");
+    const filterAt = filterFocused ? doc.activeElement.selectionStart : null;
     menu.innerHTML = "";
-    for (const summary of list?.designs ?? []) menu.append(menuRow(summary));
-    menu.append(el("div", "dc-menu-sep"));
+    const filter = el("input", "dc-menu-filter");
+    filter.type = "search";
+    filter.value = menuFilter;
+    filter.placeholder = t("filterDesigns");
+    filter.setAttribute("aria-label", t("filterDesigns"));
+    filter.addEventListener("input", () => {
+      menuFilter = filter.value;
+      renderMenu();
+    });
+    filter.addEventListener("keydown", (event) => {
+      event.stopPropagation();
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeMenu();
+        picker.focus();
+      }
+    });
+    menu.append(filter);
+
+    const listNode = el("div", "dc-menu-list");
+    const designs = [...(list?.designs ?? [])].filter((summary) => designMatches(summary, menuFilter)).sort(byRecent);
+    const current = designs.find((summary) => summary.slug === slug);
+    if (current) listNode.append(menuRow(current));
+
+    const grouped: Record<DesignSection, DesignSummary[]> = { recent: [], earlier: [], archived: [] };
+    for (const summary of designs) {
+      if (summary.slug === slug) continue;
+      grouped[designSection(summary)].push(summary);
+    }
+    if (menuJustOpened && grouped.recent.length === 0 && grouped.earlier.length > 0 && !menuFilter) menuSections.earlier = true;
+    menuJustOpened = false;
+
+    const sectionTitle = { recent: t("recent"), earlier: t("earlierDesigns"), archived: t("archived") };
+    for (const section of ["recent", "earlier", "archived"] as const) {
+      const rows = grouped[section];
+      if (rows.length === 0) continue;
+      const open = menuFilter ? true : menuSections[section];
+      const header = el("button", "dc-menu-section");
+      header.type = "button";
+      header.setAttribute("aria-expanded", String(open));
+      const mark = el("span", "dc-menu-icon");
+      mark.innerHTML = icon(open ? "chevron" : "chevronRight");
+      header.append(mark, el("span", "dc-menu-title", sectionTitle[section]), el("span", "dc-menu-count", String(rows.length)));
+      header.addEventListener("click", (event) => {
+        event.stopPropagation();
+        menuSections[section] = !menuSections[section];
+        renderMenu();
+      });
+      listNode.append(header);
+      if (open) for (const summary of rows) listNode.append(menuRow(summary));
+    }
+    menu.append(listNode);
+
+    const foot = el("div", "dc-menu-foot");
     const add = el("button", "dc-menu-pick dc-menu-new");
     add.type = "button";
     add.setAttribute("role", "menuitem");
@@ -1791,11 +1900,15 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       closeMenu();
       void importFromFile();
     });
-    // In rows like the designs', so their hover spans the same width.
     for (const action of [add, load]) {
       const row = el("div", "dc-menu-item");
       row.append(action);
-      menu.append(row);
+      foot.append(row);
+    }
+    menu.append(foot);
+    if (filterFocused) {
+      filter.focus();
+      if (filterAt !== null) filter.setSelectionRange(filterAt, filterAt);
     }
   }
 
@@ -1815,6 +1928,16 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       fail(error);
     } finally {
       importing = false;
+    }
+  }
+
+  async function archiveFromMenu(summary: DesignSummary): Promise<void> {
+    if (!api.archiveDesign) return;
+    try {
+      await api.archiveDesign(summary.slug, !summary.archived);
+      await loadList();
+    } catch (error) {
+      fail(error);
     }
   }
 
@@ -1849,7 +1972,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   function menuKey(event: KeyboardEvent): void {
     if (!menu) return;
     event.stopPropagation();
-    if (event.target instanceof win!.HTMLInputElement) return;
+    if (event.target instanceof win!.HTMLInputElement && event.key !== "Escape") return;
     const items = [...menu.querySelectorAll<HTMLElement>(".dc-menu-pick")];
     const at = items.indexOf(doc.activeElement as HTMLElement);
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -1987,6 +2110,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     list = next;
     if (changed) renderPicker();
     const slugs = next.designs.map((summary) => summary.slug);
+    const visible = next.designs.filter((summary) => !summary.archived).map((summary) => summary.slug);
     if (slugs.length === 0) {
       showEmpty();
       if (slug) await selectDesign(null);
@@ -1998,8 +2122,8 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
     if (added) {
       expectingNew = null;
       await selectDesign(added);
-    } else if (!slug || !slugs.includes(slug)) {
-      await selectDesign(slugs[0] ?? null);
+    } else if (!slug || !slugs.includes(slug) || (slug && next.designs.find((summary) => summary.slug === slug)?.archived && visible.length > 0)) {
+      await selectDesign(visible[0] ?? slugs[0] ?? null);
     } else if (changed) {
       await loadDesign();
     }
@@ -2247,6 +2371,10 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
   };
   doc.addEventListener("pointerdown", closeMenuOutside, true);
   win.addEventListener("blur", closeMenu);
+  const refreshWhenShown = () => {
+    if (!doc.hidden) void loadList().catch(() => {});
+  };
+  doc.addEventListener("visibilitychange", refreshWhenShown);
   // A slider dragged past its row keeps the outlines until it is let go.
   const endTweakDrag = (event: PointerEvent) => {
     if (!tweakDragging) return;
@@ -2309,6 +2437,7 @@ export function mountCanvas(options: CanvasOptions): CanvasHandle {
       resizeObserver.disconnect();
       win.removeEventListener("message", onMessage);
       doc.removeEventListener("pointerdown", closeMenuOutside, true);
+      doc.removeEventListener("visibilitychange", refreshWhenShown);
       win.removeEventListener("blur", closeMenu);
       win.removeEventListener("pointerup", endTweakDrag);
       win.removeEventListener("pointermove", followPan);

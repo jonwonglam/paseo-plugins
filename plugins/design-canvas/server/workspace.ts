@@ -17,11 +17,32 @@ export async function workspaceRoot(paseo: PaseoApi, workspaceId: string): Promi
   return directory;
 }
 
+export async function workspaceProject(paseo: PaseoApi, workspaceId: string): Promise<string> {
+  const handle = paseo.workspaces.ref(workspaceId);
+  const current = await handle.refresh();
+  return current?.projectDisplayName || current?.name || handle.name || workspaceId;
+}
+
+export async function workspaceCreatedAt(paseo: PaseoApi, workspaceId: string): Promise<number | null> {
+  const listed = (await listWorkspaces(paseo)).find((workspace) => workspace.id === workspaceId);
+  if (listed?.createdAt) return listed.createdAt;
+  const handle = paseo.workspaces.ref(workspaceId);
+  await handle.refresh();
+  return createdAtMs("createdAt" in handle ? (handle as { createdAt?: string | null }).createdAt : null);
+}
+
 export interface WorkspaceEntry {
   id: string;
   directory: string;
   project: string;
   name: string;
+  createdAt: number | null;
+}
+
+function createdAtMs(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const at = Date.parse(value);
+  return Number.isFinite(at) ? at : null;
 }
 
 /** The workspaces on this host that the user can see, most recently active first. */
@@ -40,7 +61,13 @@ export async function listWorkspaces(paseo: PaseoApi): Promise<WorkspaceEntry[]>
       if (!directory || seen.has(directory)) continue;
       seen.add(directory);
       cache.set(workspace.id, { directory, at: Date.now() });
-      out.push({ id: workspace.id, directory, project: workspace.projectDisplayName, name: workspace.name });
+      out.push({
+        id: workspace.id,
+        directory,
+        project: workspace.projectDisplayName,
+        name: workspace.name,
+        createdAt: createdAtMs("createdAt" in workspace ? (workspace as { createdAt?: string | null }).createdAt : null),
+      });
     }
     cursor = result.pageInfo.nextCursor ?? undefined;
     if (!result.pageInfo.hasMore || !cursor) break;

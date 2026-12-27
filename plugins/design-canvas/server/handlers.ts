@@ -1,4 +1,5 @@
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginServerContext, PluginSettings } from "@getpaseo/plugin/server";
+import { archiveSettings, isArchived } from "../shared/archive";
 import {
   addComment,
   deleteComment,
@@ -21,20 +22,54 @@ import {
   updateComment,
 } from "../shared/rpc";
 import * as store from "./store";
-import { listWorkspaces, workspaceRoot } from "./workspace";
+import { designRecency, isInherited, readDesignGit } from "./git";
+import { listWorkspaces, workspaceCreatedAt, workspaceProject, workspaceRoot } from "./workspace";
 
-export function registerHandlers(server: PluginServerContext, now: () => number = Date.now): void {
+type ArchiveSettings = PluginSettings<typeof archiveSettings.schema>;
+
+const gitMemo = new Map<string, { at: number; key: string; git: Awaited<ReturnType<typeof readDesignGit>> }>();
+
+async function designGit(root: string, slugs: string[]) {
+  const key = slugs.join("\0");
+  const cached = gitMemo.get(root);
+  if (cached && cached.key === key && Date.now() - cached.at < 4000) return cached.git;
+  const git = await readDesignGit(root, slugs);
+  gitMemo.set(root, { at: Date.now(), key, git });
+  return git;
+}
+
+async function archivedEntries(settings: ArchiveSettings | undefined) {
+  if (!settings) return [];
+  const current = await settings.read();
+  return current.status === "ready" ? current.values.archived : [];
+}
+
+export function registerHandlers(server: PluginServerContext, now: () => number = Date.now, settings?: ArchiveSettings): void {
   server.handle(listDesigns, async ({ workspaceId }, { paseo }) => {
     const root = await workspaceRoot(paseo, workspaceId);
-    const [initialized, slugs, version] = await Promise.all([
+    const [initialized, slugs, version, project, archived, createdAt] = await Promise.all([
       store.isInitialized(root),
       store.listSlugs(root),
       store.listVersion(root),
+      workspaceProject(paseo, workspaceId),
+      archivedEntries(settings),
+      workspaceCreatedAt(paseo, workspaceId),
     ]);
-    const designs = await Promise.all(slugs.map((slug) => store.summarize(root, slug)));
+    const git = await designGit(root, slugs);
+    const designs = await Promise.all(
+      slugs.map(async (slug) => {
+        const info = git.get(slug) ?? { tracked: false, dirty: true, committedAt: null };
+        return {
+          ...(await store.summarize(root, slug)),
+          archived: isArchived(archived, project, slug),
+          updatedAt: designRecency(await store.designUpdatedAt(root, slug), info),
+          inherited: isInherited(info, createdAt),
+        };
+      }),
+    );
     // Agents read the guide; keep it current when the plugin is updated.
     if (initialized) await store.refreshGuide(root).catch(() => {});
-    return { initialized, designs, version };
+    return { initialized, designs, version: `${version}:${archived.map((entry) => `${entry.project}/${entry.slug}`).join(",")}` };
   });
 
   server.handle(getDesign, async ({ workspaceId, slug }, { paseo }) =>
@@ -98,19 +133,25 @@ export function registerHandlers(server: PluginServerContext, now: () => number 
   );
 
   server.handle(listHome, async (_input, { paseo }) => {
-    const workspaces = await listWorkspaces(paseo);
+    const [workspaces, archived] = await Promise.all([listWorkspaces(paseo), archivedEntries(settings)]);
     const projects = await Promise.all(
       workspaces.map(async (workspace) => {
         const root = workspace.directory;
         const [slugs, agents]: [string[], Record<string, string>] = (await store.isInitialized(root))
           ? await Promise.all([store.listSlugs(root), store.readDesignAgents(root)])
           : [[], {}];
+        const git = await readDesignGit(root, slugs);
         const designs = await Promise.all(
-          slugs.map(async (slug) => ({
-            ...(await store.summarize(root, slug)),
-            updatedAt: await store.designUpdatedAt(root, slug),
-            agentId: agents[slug] ?? null,
-          })),
+          slugs.map(async (slug) => {
+            const info = git.get(slug) ?? { tracked: false, dirty: true, committedAt: null };
+            return {
+              ...(await store.summarize(root, slug)),
+              updatedAt: designRecency(await store.designUpdatedAt(root, slug), info),
+              agentId: agents[slug] ?? null,
+              archived: isArchived(archived, workspace.project, slug),
+              inherited: isInherited(info, workspace.createdAt),
+            };
+          }),
         );
         return { workspaceId: workspace.id, directory: root, project: workspace.project, workspace: workspace.name, designs };
       }),

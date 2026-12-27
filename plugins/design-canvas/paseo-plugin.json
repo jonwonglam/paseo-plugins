@@ -1,9 +1,10 @@
 {
   "id": "design-canvas",
-  "name": "Design canvas",
+  "name": "Jon's Design canvas",
   "description": "Type /canvas in any chat to design with your agent on a shared canvas.",
   "translations": {
     "zh-CN": {
+      "name": "Jon 的设计画布",
       "description": "在任意聊天里输入 /canvas，和 agent 在画布上一起做设计。"
     }
   },

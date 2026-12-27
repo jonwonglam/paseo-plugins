@@ -90,7 +90,7 @@ export function MobileCanvas({
     const list = await api.listDesigns();
     if (list.version === versions.current.list) return;
     versions.current.list = list.version;
-    setDesigns(list.designs);
+    setDesigns(list.designs.filter((design) => !design.archived));
     const known = expecting.current;
     const created = known ? list.designs.find((d) => !known.has(d.slug)) : undefined;
     if (created) {
